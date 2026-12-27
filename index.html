@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>Upbeat</title>
+<meta name="description" content="Тапай, лети вгору, не торкайся чорного.">
+<meta property="og:title" content="Upbeat">
+<meta property="og:description" content="Тапай, лети вгору, не торкайся чорного.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23e0261b'/></svg>">
+<style>
+  :root { color-scheme: light; --red: #e0261b; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; overscroll-behavior: none;
+    font: 16px/1.3 system-ui, sans-serif; color: #111; user-select: none; -webkit-user-select: none; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  .btns { position: fixed; left: calc(8px + env(safe-area-inset-left)); top: calc(8px + env(safe-area-inset-top)); display: flex; gap: 8px; }
+  button { font: inherit; min-height: 44px; padding: 0 14px; border: 1px solid #bbb; border-radius: 10px; background: #fff; color: #111; }
+  #modes { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(20px + env(safe-area-inset-bottom)); }
+  #modes div { display: flex; }
+  #modes button { min-width: 130px; min-height: 48px; border-radius: 0; border-right-width: 0; }
+  #modes button:first-child { border-radius: 10px 0 0 10px; }
+  #modes button:last-child { border-radius: 0 10px 10px 0; border-right-width: 1px; }
+  #modes button[aria-pressed=true] { background: #111; color: #fff; border-color: #111; }
+  #panel { position: fixed; left: 0; right: 0; bottom: 0; max-height: 75%; overflow: auto; background: #fff; border-top: 1px solid #bbb;
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom)); }
+  #panel label { display: block; margin-bottom: 10px; }
+  #panel label span { display: flex; justify-content: space-between; }
+  #panel output { font-variant-numeric: tabular-nums; font-weight: 600; }
+  #panel input { width: 100%; height: 32px; margin: 0; accent-color: var(--red); }
+  #modes select { font: inherit; width: 100%; min-height: 44px; margin-bottom: 8px; padding: 0 10px; border: 1px solid #bbb; border-radius: 10px; background: #fff; color: #111; }
+  #panel .row { display: flex; gap: 8px; }
+  #panel .row button { flex: 1; }
+  #info { margin: 0 0 12px; color: #555; font-size: 14px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="btns" id="btns">
+  <button id="finish" hidden>Закінчити</button>
+  <button id="open">Налаштування</button>
+  <button id="full">На весь екран</button>
+</div>
+<div id="modes">
+  <select id="from" aria-label="Звідки почати тренування"></select>
+  <div>  <button data-mode="play">Гра</button><button data-mode="train">Тренування</button></div>
+</div>
+<div id="panel" hidden>
+  <div id="sliders"></div>
+  <p id="info"></p>
+  <div class="row"><button id="reset">Скинути</button><button id="close">Готово</button></div>
+</div>
+
+<script id="core">
+// Логіка гри без екрана: її ж перевіряють тести (tests/core.test.js).
+// Одиниці — пікселі з REVIEWS.md: поле завширшки 447. Висота h росте вгору, старт м'яча — 0.
+const DEFAULTS = { jump: 1450, gravity: 1000, drag: 5, obstacles: 1, camera: 1 };
+
+const FIELD_W = 447, BALL_X = 221, BALL_R = 17, START_Y = 476, REF_H = 691;
+const FIRST_ROW = 130;            // від м'яча на старті до першого ряду
+const GATE = { w: 130, h: 34, min: 70, max: 155, speed: 90 };
+const SINGLE = { w: 65, h: 34, min: 37, max: 407, speed: 180 };
+const SPIN = 83;                  // градусів за секунду
+// кільце: два квадрати навпроти; r — радіус, a — сторона, dir — напрямок (1 — проти годинникової)
+const CIRCLE = { rings: [{ r: 130, a: 30, dir: 1 }] };
+const DOUBLE = { max: 1.5, rings: [{ r: 156, a: 35, dir: 1 }, { r: 98, a: 22, dir: -1 }] };
+
+// --- Власні перепони (в оригіналі їх не було або ми їх не бачили). move(t, side) повертає блоки в момент t.
+const sq = (x, dh, a, rot = 0) => ({ x, dh, w: a, h: a, rot });
+// Прес: довго відкритий, здригається й різко змикається. Вчить чекати на сигнал.
+const PRESS = { h: 34, line: true, period: 2.4, move(t) {
+  const p = t % 2.4, open = 55, shut = 146;
+  const x = p < 1.45 ? open + (p > 1.1 ? 4 * Math.sin(p * 70) : 0) : p < 1.63 ? open + (shut - open) * (p - 1.45) / .18
+    : p < 1.98 ? shut : shut - (shut - open) * (p - 1.98) / .42;
+  return [x, 2 * BALL_X - x].map(x => ({ x, dh: 0, w: 150, h: 34, rot: 0 }));
+} };
+// Потік: блоки їдуть в один бік без кінця. Вчить рівного ритму.
+const STREAM = { h: 34, line: true, period: 2, move(t, side) {
+  return [0, 1, 2].map(i => ({ x: BALL_X + side * ((t * 120 + i * 240) % 720 - 360), dh: 0, w: 60, h: 34, rot: 0 }));
+} };
+// Вітряк: довга лопать навколо осі збоку. Вчить пролітати слідом за нею.
+const MILL = { tall: 145, period: 180 / 65, pivot: 125, move(t, side) {
+  return [{ x: BALL_X - side * 125, dh: 0, w: 290, h: 26, rot: side * t * 65 * Math.PI / 180 }];
+} };
+// Вісімка: два квадрати біжать петлею й перетинають середину по черзі.
+const eight = (t, w, h, a) => [0, 90].map(o => {
+  const f = (t * 60 + o) * Math.PI / 180;
+  return sq(BALL_X + w * Math.sin(f), h * Math.sin(2 * f), a);
+});
+const EIGHT = { tall: 75, period: 6, loop: [150, 60], move: (t, side) => eight(side * t + 600, 150, 60, 30) };
+// Вісімка в кільці: фінал етапу вісімок.
+const EIGHT_RING = { tall: 181, period: 18, loop: [100, 45], ring: 156, move(t, side) {
+  const f = side * t * 50 * Math.PI / 180, c = 156 * Math.cos(f), q = 156 * Math.sin(f);
+  return [sq(BALL_X + c, q, 35, f + Math.PI / 4), sq(BALL_X - c, -q, 35, f + Math.PI / 4), ...eight(t, 100, 45, 24)];
+} };
+const reach = k => k.tall ? k.tall : k.rings ? k.rings[0].r + k.rings[0].a * .71 : k.h / 2;   // пів висоти ряду
+
+// at — момент (с), коли ворота зімкнені / блок у правому краю. Зняті з авторського відео.
+const LEVEL = [];
+[0, 0, 0, 0, 0, .06, .33, 1.05, .53, 1.48].forEach((at, i) => LEVEL.push({ kind: GATE, stage: 'Ворота', y: i * 303, at, pts: 1 }));
+[.07, .22, .38, .53, .69].forEach((at, i) => LEVEL.push({ kind: GATE, y: 2945 + i * 43.5, at, pts: i % 4 ? 0 : 1 }));
+[0, .62, 3.79, 3.45, 1.25, 2.71, 3.72, .57, 1.24, 3.92, 2.24, .47, .97].forEach((at, i) => LEVEL.push({ kind: SINGLE, stage: 'Блоки', y: 3640 + i * 304.5, at, pts: 1 }));
+[2.86, 2.92, 3.24, 3.42, 3.72].forEach((at, i) => LEVEL.push({ kind: SINGLE, y: 7512 + i * 43.5, at, pts: i % 4 ? 0 : 1 }));
+// Кола: кут правого квадрата в градусах на початку й напрямок, теж з авторського відео.
+[[154, -1], [76, 1], [25, -1], [148, 1], [2, -1], [146, 1], [111, 1]]
+  .forEach(([a, dir], i) => LEVEL.push({ kind: CIRCLE, stage: 'Кола', y: 8165 + i * 607, angles: [a], dir, pts: 1 }));
+[[154, 26], [33, 147]]
+  .forEach((angles, i) => LEVEL.push({ kind: DOUBLE, stage: 'Подвійні кола', y: 12414 + i * 607, angles, dir: 1, pts: 1 }));
+
+// --- Далі нескінченні хвилі: перепочинок → перепона → складний фінал → пауза.
+// Порядок випадковий, але завжди той самий, тож його можна вивчити.
+let seed = 218;
+const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+const pick = a => a[Math.floor(rnd() * a.length)];
+const ROWS = LEVEL.map(r => ({ ...r, h: FIRST_ROW + r.y, mul: 1 }));
+const INTRO = [['Прес', PRESS], ['Потік', STREAM], ['Вітряк', MILL], ['Вісімка', EIGHT]];
+const WAVE_SPEEDUP = .05, MAX_SPEED = 2.2;
+let wave = 0, lastFinale = '';
+
+function addRow(kind, mul, extra = {}, gap = 0) {
+  const prev = ROWS[ROWS.length - 1];
+  mul = Math.min(mul, kind.max || MAX_SPEED);          // складні фігури прискорюються менше
+  const h = prev.h + (gap || reach(prev.kind) + reach(kind) + 269) + (extra.pause || 0);
+  const row = { kind, h, mul, pts: 1, side: ROWS.length % 2 ? 1 : -1, ...extra };
+  if (kind.rings) { row.angles ??= kind.rings.map(() => rnd() * 180); row.dir ??= row.side; }
+  else row.at ??= rnd() * (kind.period || 4);
+  ROWS.push(row);
+}
+// Щільна пачка: сусідні ряди запізнюються на lag, тож крізь неї біжить хвиля
+function addPack(kind, mul, n, lag, sign) {
+  const at = rnd() * 2 + 1, side = pick([1, -1]);
+  for (let i = 0; i < n; i++) addRow(kind, mul, { at: at + sign * i * lag * mul, side, pts: i % (n - 1) ? 0 : 1, pause: 0 }, i ? 43.5 : 218);
+}
+const FINALES = {
+  'ворота': m => addPack(GATE, m, 5, .15, 1), 'блоки': m => addPack(SINGLE, m, 5, .15, 1),
+  'Прес': m => addPack(PRESS, m, 3, .12, -1), 'Потік': m => addPack(STREAM, m, 4, .12, -1),
+  'Вітряк': m => { addRow(MILL, m, { side: 1 }); addRow(MILL, m, { side: -1 }, 330); },
+  'Вісімка': m => addRow(EIGHT_RING, m), 'кола': m => { addRow(DOUBLE, m); addRow(DOUBLE, m); }
+};
+function addWave() {
+  const mul = Math.min(MAX_SPEED, 1 + wave * WAVE_SPEEDUP), intro = INTRO[wave], from = ROWS.length;
+  const rest = wave % 2 ? SINGLE : GATE;
+  for (let i = 0; i < 3; i++) addRow(rest, mul * .85, { pause: i ? 0 : 218 });
+  if (intro) for (let i = 0; i < 4; i++) addRow(intro[1], mul);
+  else {
+    const a = pick([PRESS, STREAM, MILL]), b = pick([CIRCLE, EIGHT, SINGLE]);
+    for (const k of [a, b, a, b]) addRow(k, mul);
+  }
+  const names = Object.keys(FINALES).filter(n => n !== lastFinale);
+  lastFinale = intro ? intro[0] : pick(names);
+  FINALES[lastFinale](mul);
+  // stage позначає, звідки починати тренування: для нових перепон — одразу з них
+  for (let i = from + 3; i < ROWS.length; i++) ROWS[i].stage = intro ? intro[0] : mul < MAX_SPEED ? 'Мікс' : 'Найшвидше';
+  wave++;
+}
+function rowAt(i) { while (i >= ROWS.length) addWave(); return ROWS[i]; }
+const STAGES = ['Ворота', 'Блоки', 'Кола', 'Подвійні кола', ...INTRO.map(x => x[0]), 'Мікс', 'Найшвидше'];
+function stageStart(name) { let i = 0; while (rowAt(i).stage !== name) i++; return i; }
+
+// Блоки ряду в момент clock: центр x, зсув dh угору від центру ряду, розміри, поворот rot (рад)
+function blocks(row, clock) {
+  const k = row.kind;
+  if (k.move) return k.move(clock * row.mul + row.at, row.side);
+  if (k.rings) return k.rings.flatMap((ring, i) => {
+    const rot = (row.angles[i] + ring.dir * row.dir * SPIN * row.mul * clock) * Math.PI / 180;
+    const c = ring.r * Math.cos(rot), q = ring.r * Math.sin(rot);
+    return [1, -1].map(m => ({ x: BALL_X + m * c, dh: m * q, w: ring.a, h: ring.a, rot: rot + Math.PI / 4 }));
+  });
+  const span = k.max - k.min;
+  const d = ((clock * row.mul - row.at) * k.speed % (2 * span) + 2 * span) % (2 * span);
+  const x = d < span ? k.max - d : k.min + d - span;
+  return (k === GATE ? [x, 2 * BALL_X - x] : [x]).map(x => ({ x, dh: 0, w: k.w, h: k.h, rot: 0 }));
+}
+
+function cameraSpeed(y) {         // y м'яча на еталонному екрані 691
+  return y > 460 ? 0 : y > 400 ? 220 : y > 260 ? 435 : y > 180 ? 760 : 900;
+}
+
+function newGame(clock = 0, from = 0) {
+  const h = rowAt(from).h - (from ? reach(rowAt(from).kind) + 113 : FIRST_ROW);
+  return { state: 'ready', h, v: 0, cam: h, clock, next: from, score: 0, deaths: 0, safeFor: 9, deadFor: 0 };
+}
+
+function tap(g, cfg) {
+  if (g.state === 'ready') g.state = 'play';
+  if (g.state === 'play') g.v = cfg.jump;
+}
+
+function hits(g) {
+  for (let i = Math.max(0, g.next - 6); ; i++) {
+    const row = rowAt(i), far = reach(row.kind) + BALL_R;
+    if (row.h - far > g.h) return false;
+    if (g.h - row.h > far) continue;
+    for (const b of blocks(row, g.clock)) {
+      const x = BALL_X - b.x, y = g.h - row.h - b.dh, c = Math.cos(b.rot), q = Math.sin(b.rot);
+      const dx = Math.max(0, Math.abs(x * c + y * q) - b.w / 2), dy = Math.max(0, Math.abs(y * c - x * q) - b.h / 2);
+      if (dx * dx + dy * dy < BALL_R * BALL_R) return true;
+    }
+  }
+}
+
+// below — скільки поля видно під стартовою точкою м'яча
+function update(g, dt, cfg, below = REF_H - START_Y) {
+  const n = Math.max(1, Math.ceil(dt * 240 - 1e-6)), s = dt / n;
+  const e = Math.exp(-cfg.drag * s), vt = cfg.gravity / cfg.drag;
+  for (let k = 0; k < n; k++) {
+    g.clock += s * cfg.obstacles;
+    if (g.state === 'ready') continue;
+    g.h += (g.v + vt) * (1 - e) / cfg.drag - vt * s;   // точний розв'язок v' = -g - drag*v
+    g.v = (g.v + vt) * e - vt;
+    if (g.state === 'dead') { g.deadFor += s; continue; }
+    const y = START_Y + g.cam - g.h;
+    let up = cameraSpeed(y) * cfg.camera;
+    if (y < 140) up = Math.max(up, g.v);               // не даємо м'ячу вилетіти за верх
+    g.cam += up * s;
+    while (g.h > rowAt(g.next).h + (rowAt(g.next).kind.h ? 0 : reach(rowAt(g.next).kind))) g.score += rowAt(g.next++).pts;
+    g.hit = hits(g);
+    if (cfg.god) {                                     // тренування: смерть лише рахуємо, гра йде далі
+      const floor = g.cam - below + BALL_R, fell = g.h < floor;
+      if (fell) { g.h = floor; g.v = Math.max(g.v, 0); }
+      if (g.hit || fell) { if (g.safeFor > .5) g.deaths++; g.safeFor = 0; }   // один дотик — одна смерть
+      else g.safeFor += s;
+    } else if (g.hit || g.cam - g.h > below + BALL_R) { g.state = 'dead'; g.v = Math.min(g.v, 0); }
+  }
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+const cfg = { ...DEFAULTS, ...store.get('cfg', {}) };
+let from = STAGES.includes(store.get('from')) ? store.get('from') : STAGES[0];
+let mode = 'play';
+let best = store.get('best', 0), game = newGame(), wasDead = false, newBest = false;
+
+const canvas = $('c'), ctx = canvas.getContext('2d');
+let scale = 1, left = 0, viewH = REF_H, baseY = START_Y;
+function resize() {
+  const w = innerWidth, h = innerHeight, dpr = Math.min(devicePixelRatio || 1, 3);
+  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  const s = Math.min(w / FIELD_W, h / REF_H);          // на широкому екрані поле по центру
+  scale = s * dpr; left = (canvas.width - FIELD_W * scale) / 2;
+  viewH = canvas.height / scale; baseY = viewH * START_Y / REF_H;
+}
+addEventListener('resize', resize); resize();
+
+function restart() { game = newGame(game.clock, mode === 'play' ? 0 : stageStart(from)); wasDead = false; }
+function press() {
+  if (!$('panel').hidden) return;
+  if (game.state === 'dead') { if (game.deadFor > .5) restart(); return; }
+  tap(game, cfg);
+}
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); press(); });
+addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat) { e.preventDefault(); press(); } });
+addEventListener('contextmenu', e => e.preventDefault());
+
+function text(s, x, y, size, color, align = 'center', weight = 700) {
+  ctx.font = `${weight} ${size}px system-ui, sans-serif`; ctx.textAlign = align; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale, 0, 0, scale, left, 0);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, FIELD_W, viewH); ctx.clip();
+  const Y = h => baseY + game.cam - h;
+  for (let i = Math.max(0, game.next - 12); ; i++) {
+    const row = rowAt(i), y = Y(row.h), k = row.kind;
+    const far = reach(k);
+    if (y < -far) break;
+    if (y > viewH + far) continue;
+    ctx.strokeStyle = '#bbb'; ctx.lineWidth = 1; ctx.setLineDash([3, 5]);
+    const arc = (x, r) => { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke(); };
+    if (k.rings) for (const ring of k.rings) arc(BALL_X, ring.r);
+    if (k.ring) arc(BALL_X, k.ring);
+    if (k.pivot) arc(BALL_X - row.side * k.pivot, k.tall);
+    if (k.loop) {
+      ctx.beginPath();
+      for (let a = 0; a < 6.3; a += .05) ctx.lineTo(BALL_X + k.loop[0] * Math.sin(a), y - k.loop[1] * Math.sin(2 * a));
+      ctx.stroke();
+    }
+    if (k.h) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(FIELD_W, y); ctx.stroke(); }
+    ctx.fillStyle = '#111';
+    for (const b of blocks(row, game.clock)) {
+      ctx.save(); ctx.translate(b.x, y - b.dh); ctx.rotate(-b.rot); ctx.fillRect(-b.w / 2, -b.h / 2, b.w, b.h); ctx.restore();
+    }
+    if (k.pivot) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(BALL_X - row.side * k.pivot, y, 5, 0, 7); ctx.fill(); }
+  }
+  ctx.setLineDash([]);
+  const dead = game.state === 'dead';
+  if (dead) { ctx.fillStyle = `rgba(20,20,20,${Math.min(.82, game.deadFor * 3)})`; ctx.fillRect(0, 0, FIELD_W, viewH); }
+  ctx.fillStyle = cfg.god && game.hit ? '#f2a9a4' : '#e0261b'; ctx.beginPath(); ctx.arc(BALL_X, Y(game.h), BALL_R, 0, 7); ctx.fill();
+  if (game.state === 'ready') {
+    text('Upbeat', BALL_X, baseY - 330, 58, '#e0261b');
+    text('Торкнись і грай', BALL_X, baseY + 70, 26, '#111');
+    if (best && mode === 'play') text('Рекорд ' + best, BALL_X, baseY + 104, 20, '#555', 'center', 500);
+  } else if (!dead) {
+    text(game.score, FIELD_W - 18, 58, 48, '#e0261b', 'right');
+    if (cfg.god) text('Смертей: ' + game.deaths, FIELD_W - 18, 86, 20, '#555', 'right', 500);
+  } else if (game.deadFor > .3) {
+    const m = viewH * .4;
+    text(game.score, BALL_X, m, 110, '#fff');
+    text(cfg.god ? 'Смертей: ' + game.deaths : newBest ? 'Новий рекорд!' : 'Рекорд ' + best, BALL_X, m + 46, 26, '#fff', 'center', 500);
+    text('Торкнись, щоб грати ще', BALL_X, m + 100, 22, '#ddd', 'center', 500);
+  }
+  ctx.restore();
+}
+
+let last = 0;
+function frame(now) {
+  const dt = Math.min(.05, Math.max(0, (now - last) / 1000)); last = now;
+  if ($('panel').hidden) {
+    update(game, dt, cfg, viewH - baseY);
+    if (game.state === 'dead' && !wasDead) {
+      wasDead = true; newBest = mode === 'play' && game.score > best;
+      if (newBest) store.set('best', best = game.score);
+    }
+  }
+  const playing = game.state === 'play', panel = !$('panel').hidden;
+  $('btns').hidden = panel || (playing && mode === 'play');
+  $('modes').hidden = panel || playing;
+  $('finish').hidden = !playing; $('full').hidden = playing;
+  draw(); requestAnimationFrame(frame);
+}
+requestAnimationFrame(t => { last = t; frame(t); });
+
+// --- повзунки ---
+const SLIDERS = [
+  ['jump', 'Сила стрибка', 800, 2200, 10], ['gravity', 'Гравітація', 300, 3000, 20], ['drag', 'Опір повітря', 1, 12, .1],
+  ['obstacles', 'Швидкість перепон', .4, 2, .05], ['camera', 'Швидкість камери', .5, 2, .05]
+];
+function info() {
+  const g = { ...newGame(), state: 'dead', v: cfg.jump }; let top = 0, t = 0;
+  while (g.v > 0) { update(g, 1 / 240, cfg); top = g.h; t += 1 / 240; }
+  $('info').textContent = `Стрибок: висота ${Math.round(top)}, вершина через ${t.toFixed(2).replace('.', ',')} с. Типово 206 і 0,42 с.`;
+}
+function sliders() {
+  $('sliders').replaceChildren(...SLIDERS.map(([k, name, min, max, step]) => {
+    const l = document.createElement('label'), s = document.createElement('span'), o = document.createElement('output'), i = document.createElement('input');
+    Object.assign(i, { type: 'range', min, max, step, value: cfg[k] });
+    o.value = cfg[k]; s.append(name, o); l.append(s, i);
+    i.oninput = () => { cfg[k] = +i.value; o.value = cfg[k]; store.set('cfg', cfg); info(); };
+    return l;
+  }));
+  info();
+}
+$('from').append(...STAGES.map(n => new Option('Почати з: ' + n, n, false, n === from)));
+$('from').onchange = () => { from = $('from').value; store.set('from', from); restart(); };
+$('open').onclick = () => { sliders(); $('panel').hidden = false; };
+$('close').onclick = () => { $('panel').hidden = true; };
+$('finish').onclick = () => { game.state = 'dead'; game.v = 0; };
+function setMode(m) {                                  // play — до першого дотику, train — без кінця
+  mode = m === 'train' ? m : 'play';
+  cfg.god = mode === 'train'; store.set('mode', mode);
+  for (const b of $('modes').querySelectorAll('button')) b.setAttribute('aria-pressed', b.dataset.mode === mode);
+  $('from').hidden = mode === 'play';
+  restart();
+}
+for (const b of $('modes').querySelectorAll('button')) b.onclick = () => setMode(b.dataset.mode);
+setMode(store.get('mode', 'play'));
+$('reset').onclick = () => { Object.assign(cfg, DEFAULTS); store.set('cfg', cfg); sliders(); };
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.().catch(() => {});
+</script>
+</body>
+</html>
